@@ -44,6 +44,7 @@ include = [
   "rails_export.py",
   "contrib/rizzstack_rails/**",
   "agy_cua_mcp.py",
+  "devin_harness.py",
   "brief.schema.json",
   "result.schema.json",
   "config.example.json",
@@ -68,6 +69,7 @@ packages = ["hyvv"]
 "rails_export.py" = "rails_export.py"
 "contrib/rizzstack_rails" = "contrib/rizzstack_rails"
 "agy_cua_mcp.py" = "agy_cua_mcp.py"
+"devin_harness.py" = "devin_harness.py"
 "brief.schema.json" = "brief.schema.json"
 "result.schema.json" = "result.schema.json"
 "config.example.json" = "hyvv/config.example.json"
