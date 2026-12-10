@@ -36,15 +36,19 @@ esac
 
 class Models(unittest.TestCase):
     def test_default_free_models_and_override(self):
-        self.assertEqual(dh.DEVIN_MODELS, ("swe-2.1", "swe-2", "swe-2-flash"))
-        self.assertEqual(dh.DEVIN_DEFAULT_MODEL, "swe-2.1")
-        self.assertEqual(dh.resolve_devin_model({}, None), "swe-2.1")
-        self.assertEqual(dh.resolve_devin_model({}, "swe-2-flash"), "swe-2-flash")
-        for bad in ("claude-opus-5", "gpt-6", "swe-2.1 --cloud", ""):
+        # ids from `devin models` (3000.17.16) listed as Free; "-lightning" (Ultrafast) variants are paid
+        self.assertEqual(dh.DEVIN_MODELS, ("swe-2-1", "swe-2-1-low", "swe-2-1-medium", "swe-2-1-high", "swe-2-1-xhigh", "swe-2-1-max",
+                                           "swe-2-medium", "swe-2-high", "swe-2-max",
+                                           "swe-2-flash-medium", "swe-2-flash-high", "swe-2-flash-max"))
+        self.assertEqual(dh.DEVIN_DEFAULT_MODEL, "swe-2-1")
+        self.assertEqual(dh.resolve_devin_model({}, None), "swe-2-1")
+        self.assertEqual(dh.resolve_devin_model({}, "swe-2-flash-high"), "swe-2-flash-high")
+        for bad in ("claude-opus-5-5-high", "swe-2-1-lightning", "swe-2-1-max-lightning", "swe-2-high-lightning", "swe-2.1", "swe-2-1 --cloud", ""):
             with self.assertRaises(ValueError): dh.resolve_devin_model({}, bad)
-        self.assertEqual(dh.devin_models({"devin_models": ["swe-2.1"]}), ("swe-2.1",))
-        with self.assertRaises(ValueError): dh.resolve_devin_model({"devin_models": ["swe-2.1"]}, "swe-2")
-        for bad_cfg in ({"devin_models": []}, {"devin_models": ["a b"]}, {"devin_models": "swe-2.1"}, {"devin_models": [3]}):
+        self.assertEqual(dh.devin_models({"devin_models": ["swe-2-1"]}), ("swe-2-1",))
+        with self.assertRaises(ValueError): dh.resolve_devin_model({"devin_models": ["swe-2-1"]}, "swe-2-high")
+        for bad_cfg in ({"devin_models": []}, {"devin_models": ["a b"]}, {"devin_models": "swe-2-1"}, {"devin_models": [3]},
+                        {"devin_models": ["swe-2-1-lightning"]}, {"devin_models": ["claude-opus-5-5-high-fast"]}):
             with self.assertRaises(ValueError): dh.devin_models(bad_cfg)
 
     def test_timeout_clamped(self):
@@ -57,13 +61,13 @@ class Models(unittest.TestCase):
 
 class Argv(unittest.TestCase):
     def test_headless_print_argv(self):
-        v = dh.devin_argv("swe-2.1", "/r/prompt.md", "/r/export.json")
-        self.assertEqual(v, ["devin", "--print", "--prompt-file", "/r/prompt.md", "--model", "swe-2.1",
+        v = dh.devin_argv("swe-2-1", "/r/prompt.md", "/r/export.json")
+        self.assertEqual(v, ["devin", "--print", "--prompt-file", "/r/prompt.md", "--model", "swe-2-1",
                              "--permission-mode", "dangerous", "--respect-workspace-trust", "false",
                              "--process-model", "in-process", "--export", "/r/export.json"])
         self.assertEqual(dh.devin_argv("swe-2", "p", "e", binary="/opt/devin")[0], "/opt/devin")
         for flag in ("--cloud", "--sandbox", "--continue", "--resume"): self.assertNotIn(flag, v)
-        with self.assertRaises(ValueError): dh.devin_argv("swe-2.1;rm -rf /", "p", "e")
+        with self.assertRaises(ValueError): dh.devin_argv("swe-2-1;rm -rf /", "p", "e")
 
 
 class Credential(unittest.TestCase):
@@ -121,7 +125,7 @@ class RunScript(unittest.TestCase):
         d = tempfile.mkdtemp(); wd = Path(d, "work dir"); wd.mkdir(); rd = Path(d, "run"); rd.mkdir(mode=0o700)
         fake = Path(d, "devin"); fake.write_text(FAKE_DEVIN); fake.chmod(0o755)
         (rd / "credentials.toml").write_bytes(SECRET); (rd / "prompt.md").write_text("do it")
-        s = dh.devin_run_script(str(wd), "swe-2.1", timeout_s, str(rd), binary=str(fake))
+        s = dh.devin_run_script(str(wd), "swe-2-1", timeout_s, str(rd), binary=str(fake))
         r = subprocess.run(["sh", "-c", s], env=dict(os.environ, FAKE_DEVIN_MODE=mode), capture_output=True, timeout=120)
         return d, wd, rd, s, r
 
@@ -132,7 +136,7 @@ class RunScript(unittest.TestCase):
         self.assertTrue((rd / "done").exists())
         seen = Path(rd, "seen.txt").read_text()
         self.assertIn("cred=yes", seen); self.assertIn("mode=600", seen); self.assertIn("stdin=notty", seen)
-        self.assertIn(f"cwd={wd}", seen); self.assertIn("--model swe-2.1", seen); self.assertIn("--print", seen)
+        self.assertIn(f"cwd={wd}", seen); self.assertIn("--model swe-2-1", seen); self.assertIn("--print", seen)
         self.assertFalse((rd / "credentials.toml").exists()); self.assertFalse((rd / "data" / "devin" / "credentials.toml").exists())
         self.assertIn("edited src/app.py", (rd / "stdout.log").read_text())
         self.assertTrue((rd / "export.json").exists())
@@ -182,7 +186,7 @@ class Runner(unittest.TestCase):
 
     def _go(self, mode="ok", **kw):
         d = tempfile.mkdtemp(); be, sbs, runner, wd = self._be(d, **kw)
-        a = {"attempt_id": "att_devin0123456789", "kind": "devin", "model": "swe-2.1",
+        a = {"attempt_id": "att_devin0123456789", "kind": "devin", "model": "swe-2-1",
              "brief": {"objective": "fix it", "project": "web", "budget": {"timeout_s": 120}}}
         async def go():
             with mock.patch.dict(os.environ, {"FAKE_DEVIN_MODE": mode}):
@@ -207,7 +211,7 @@ class Runner(unittest.TestCase):
         self.assertEqual([e["seq"] for e in evs], [1, 2, 3])
         self.assertEqual(res["status"], "completed"); self.assertIsNone(res["error"])
         self.assertIn("edited src/app.py", res["text"]); self.assertNotIn("shouldberedacted", res["text"])
-        self.assertEqual(res["usage"]["harness"], "devin"); self.assertEqual(res["usage"]["model"], "swe-2.1")
+        self.assertEqual(res["usage"]["harness"], "devin"); self.assertEqual(res["usage"]["model"], "swe-2-1")
         self.assertEqual(res["usage"]["export"]["turns"], 2)
         self.assertIn("steps", res["transcript"])
         sbs.delete.assert_awaited_with("devin-0123456789")
@@ -230,14 +234,14 @@ class Runner(unittest.TestCase):
     def test_refuses_before_sandbox_without_credential_or_image(self):
         for kw in ({"cred": False}, {"image": None}):
             d = tempfile.mkdtemp(); be, sbs, runner, wd = self._be(d, **kw)
-            a = {"attempt_id": "att_devin00000000ff", "kind": "devin", "model": "swe-2.1", "brief": {"objective": "x", "project": "web"}}
+            a = {"attempt_id": "att_devin00000000ff", "kind": "devin", "model": "swe-2-1", "brief": {"objective": "x", "project": "web"}}
             with self.assertRaises(ValueError): asyncio.run(runner.start(a))
             sbs.create.assert_not_awaited()
 
     def test_refuses_non_free_model_and_projectless_brief(self):
         d = tempfile.mkdtemp(); be, sbs, runner, wd = self._be(d)
         for a in ({"attempt_id": "att_devin00000000aa", "kind": "devin", "model": "claude-opus-5", "brief": {"objective": "x", "project": "web"}},
-                  {"attempt_id": "att_devin00000000bb", "kind": "devin", "model": "swe-2.1", "brief": {"objective": "x"}}):
+                  {"attempt_id": "att_devin00000000bb", "kind": "devin", "model": "swe-2-1", "brief": {"objective": "x"}}):
             with self.assertRaises(ValueError): asyncio.run(runner.start(a))
         sbs.create.assert_not_awaited()
 
@@ -259,10 +263,10 @@ class Wiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             L = self._L(d)
             a, _ = L.submit("att_devin00000001", {"objective": "x", "project": "web"}, None, "devin")
-            self.assertEqual((a["kind"], a["model"]), ("devin", "swe-2.1"))
+            self.assertEqual((a["kind"], a["model"]), ("devin", "swe-2-1"))
             self.assertEqual(L.public(a)["kind"], "devin")
-            b, _ = L.submit("att_devin00000002", {"objective": "x", "project": "web", "model": "swe-2-flash"}, None, "devin")
-            self.assertEqual(b["model"], "swe-2-flash")
+            b, _ = L.submit("att_devin00000002", {"objective": "x", "project": "web", "model": "swe-2-flash-medium"}, None, "devin")
+            self.assertEqual(b["model"], "swe-2-flash-medium")
             for i, (brief, model) in enumerate((({"objective": "x", "project": "web"}, "deepseek-v4.1-flash"),
                                                 ({"objective": "x"}, None), ({"objective": "x", "project": "remote"}, None))):
                 with self.assertRaises(ValueError): L.submit(f"att_devin0000001{i}", brief, model, "devin")
@@ -292,7 +296,7 @@ class Wiring(unittest.TestCase):
         be.devin.interrupt.assert_awaited_with(a); be.devin.cleanup.assert_awaited_with(a)
 
     def test_landed_event_harness_is_devin(self):
-        a = {"attempt_id": "att_devin000000bb", "kind": "devin", "model": "swe-2.1", "state": "succeeded", "brief": {"objective": "x"}}
+        a = {"attempt_id": "att_devin000000bb", "kind": "devin", "model": "swe-2-1", "state": "succeeded", "brief": {"objective": "x"}}
         with tempfile.TemporaryDirectory() as d:
             e = launcher.build_landed_event(a, {}, str(Path(d, "missing.result.json")))
         self.assertEqual(e["data"]["backend"]["harness"], "devin")

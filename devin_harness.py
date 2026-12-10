@@ -6,14 +6,20 @@ script moves it to Devin's XDG data dir with mode 600, and every exit path remov
 Credential bytes are never returned, logged, or placed in events, results, or attempt records.
 """
 from __future__ import annotations
-import json, os, re, shlex
+import json, logging, os, re, shlex
 from pathlib import Path
 
 DEVIN_CLI_VERSION = "3000.17.16"
-DEVIN_MODELS = ("swe-2.1", "swe-2", "swe-2-flash")
-DEVIN_DEFAULT_MODEL = "swe-2.1"
+# Model ids from `devin models` (3000.17.16, Dec 9 2026) that the CLI lists as Free on Pro, Max and
+# Teams plans. The "-lightning" (Ultrafast) variants are paid and are never allowed.
+DEVIN_MODELS = ("swe-2-1", "swe-2-1-low", "swe-2-1-medium", "swe-2-1-high", "swe-2-1-xhigh", "swe-2-1-max",
+                "swe-2-medium", "swe-2-high", "swe-2-max",
+                "swe-2-flash-medium", "swe-2-flash-high", "swe-2-flash-max")
+DEVIN_DEFAULT_MODEL = "swe-2-1"
+_PAID_SUFFIXES = ("-lightning", "-fast")
 DEVIN_TIMEOUT_S = (60, 1800, 3600)  # min, default, max
 DEVIN_RUN_ROOT = "/tmp/orbit-devin"
+_LOG = logging.getLogger("hyvv.devin")
 
 _MODEL_RE = re.compile(r"[A-Za-z0-9._-]+\Z")
 _COG_RE = re.compile(r"cog_[A-Za-z0-9_-]+")
@@ -31,6 +37,8 @@ def devin_models(cfg):
     for model in raw:
         if not isinstance(model, str) or not _MODEL_RE.fullmatch(model):
             raise ValueError("devin_models entries must match [A-Za-z0-9._-]+")
+        if model.endswith(_PAID_SUFFIXES):
+            raise ValueError(f"devin_models may not list paid variants: {model}")
     return tuple(raw)
 
 
@@ -203,7 +211,8 @@ class DevinRunner:
         except (TypeError, ValueError):
             return None
 
-    async def start(self, a):
+    def _validate(self, a):
+        """Everything start() checks before it creates anything: model, image, project, credential."""
         cfg = self.be.cfg
         brief = a.get("brief") or {}
         model = resolve_devin_model(cfg, a.get("model"))
@@ -213,6 +222,10 @@ class DevinRunner:
         proj = (cfg.get("projects") or {}).get(brief.get("project", ""))
         if not isinstance(proj, dict) or not proj.get("path"):
             raise ValueError("devin needs brief.project naming a local-path project on this PC")
+        return cfg, brief, model, image, proj
+
+    async def start(self, a):
+        cfg, brief, model, image, proj = self._validate(a)
         cred = load_devin_credential(cfg)
 
         aid = a["attempt_id"]
@@ -305,8 +318,8 @@ class DevinRunner:
                 'kill -TERM "$p" 2>/dev/null || true; sleep 1; '
                 'pkill -KILL -P "$p" 2>/dev/null || true; kill -KILL "$p" 2>/dev/null || true; '
                 'fi; fi'))
-        except Exception:
-            pass
+        except Exception as ex:  # best effort: the sandbox is deleted at cleanup anyway
+            _LOG.warning("devin interrupt failed: %s", type(ex).__name__)
 
     async def environment(self, a):
         rd = a["devin_run_dir"]
@@ -325,12 +338,12 @@ class DevinRunner:
             if name and rd:
                 sb = await self.be._sandbox(name)
                 await self.be._sh(sb, f"rm -rf {shlex.quote(rd + '/data')} {shlex.quote(rd + '/credentials.toml')}")
-        except Exception:
-            pass
+        except Exception as ex:  # best effort: deleting the sandbox below removes it too
+            _LOG.warning("devin credential cleanup failed: %s", type(ex).__name__)
         try:
             if name:
                 await self.be.client.sandboxes().delete(name)
-        except Exception:
-            pass
+        except Exception as ex:
+            _LOG.warning("devin sandbox delete failed: %s", type(ex).__name__)
         if name:
             self.be._sb.pop(name, None)

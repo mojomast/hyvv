@@ -23,5 +23,7 @@ several bees may use one seat at once is not documented and should be confirmed 
 
 ## Models
 
-`devin_models` (optional) narrows the allow-list; the default is the SWE models that Cognition lists
-as free in Devin CLI on Pro, Max and Teams plans: `swe-2.1` (default), `swe-2`, `swe-2-flash`.
+`devin_models` (optional) narrows the allow-list. The default is the ids that `devin models` lists as
+Free (Pro, Max and Teams plans): `swe-2-1` (default) and `swe-2-1-low|medium|high|xhigh|max`,
+`swe-2-medium|high|max`, `swe-2-flash-medium|high|max`. The `-lightning` (Ultrafast) variants are paid and
+are refused even if listed in `devin_models`. `--cloud` is never passed.

@@ -35,10 +35,16 @@ if _landing_export is None:  # pragma: no cover - loaded from a sibling copy
     except Exception:
         _landing_export = None
 
-try:
+try:  # shipped beside launcher.py in the wheel; a bare launcher.py copy still imports (kind "devin" is then refused)
     import devin_harness
-except ImportError:  # pragma: no cover - launcher.py can be deployed alone
+except ImportError:  # pragma: no cover - launcher.py copied alone
     devin_harness = None
+DEVIN_MODEL_SET = set(devin_harness.DEVIN_MODELS) if devin_harness else set()
+
+
+def _devin_module():
+    if devin_harness is None: raise ValueError("kind devin needs devin_harness.py beside launcher.py")
+    return devin_harness
 
 try:  # the vendored standard-library brief/attempt validator (B3)
     from hyvv import rizzstack_validators as _rizzstack_validators
@@ -1604,7 +1610,7 @@ class CuaBackend:
         self._sb = {}
         self._sdc = {}
         self.agy = AgyCuaRunner(self)
-        self.devin = devin_harness.DevinRunner(self, sandbox_name, render_prompt)
+        self.devin = devin_harness.DevinRunner(self, sandbox_name, render_prompt) if devin_harness else None
         self.checks = DockerCheckRunner(cfg)  # check jobs: docker directly (Cua cannot set a seccomp profile)
 
     async def check_start(self, a): return await self.checks.start(a)
@@ -2800,7 +2806,7 @@ class Launcher:
                 if m not in AGY_MODELS: raise ValueError(f"agy tier/model not allowed: {sel} (tiers: {', '.join(AGY_TIERS)})")
                 spec = {"name": m, "tier": next((t for t, v in AGY_TIERS.items() if v == m and sel in (t, m)), None)}
             elif kind == "devin":
-                spec = {"name": devin_harness.resolve_devin_model(self.cfg, model or brief.get("model") or brief.get("tier"))}
+                spec = {"name": _devin_module().resolve_devin_model(self.cfg, model or brief.get("model") or brief.get("tier"))}
                 if not self.cfg["projects"].get(brief.get("project", ""), {}).get("path"):
                     raise ValueError("devin needs brief.project naming a local-path project on this PC")
             else:
@@ -2853,7 +2859,7 @@ class Launcher:
         with self.lock:
             _, event, _ = emit_landed_record(a, self.dir, self.cfg, result_path)
             if self.rails:
-                self.rails.receipt(a['attempt_id'], event.get(LANDED_USAGE_ATTR), MODELS.keys() | AGY_MODELS | set(devin_harness.DEVIN_MODELS),
+                self.rails.receipt(a['attempt_id'], event.get(LANDED_USAGE_ATTR), MODELS.keys() | AGY_MODELS | DEVIN_MODEL_SET,
                                    agy=a.get('kind') == 'agy-cua')
             return event
 
@@ -2877,7 +2883,7 @@ class Launcher:
         existing = _scan_landed_events(outbox)
         recorded_receipts = self.rails.final_receipts() if self.rails is not None else set()
         created_events = []
-        models = MODELS.keys() | AGY_MODELS | set(devin_harness.DEVIN_MODELS)
+        models = MODELS.keys() | AGY_MODELS | DEVIN_MODEL_SET
         for a in terminal:
             aid = a.get("attempt_id")
             try:
@@ -3693,7 +3699,7 @@ class Launcher:
             except Exception: claims = {"unparsed": True}
         return {"schema": "orbit.local-worker.result/v1", "attempt_id": a["attempt_id"],
                 "source": {"project": b.get("project"), "repo_rev": b.get("source_rev"), "input_manifest_sha256": b.get("input_manifest_sha256"),
-                           "image": self.cfg["image"], "kind": a.get("kind") or "opencode", "mode": a.get("mode"), "tier": a.get("tier"), "harness": "devin" if a.get("kind") == "devin" else "agy" if a.get("kind") == "agy-cua" else "opencode", "model": a.get("model") or self.cfg["model"], "fallback": a.get("fallback"), "tier_pool": a.get("pool"), "model_history": a.get("model_history"), "launcher": build_version()},
+                           "image": self.cfg.get("devin_image") if a.get("kind") == "devin" else self.cfg["image"], "kind": a.get("kind") or "opencode", "mode": a.get("mode"), "tier": a.get("tier"), "harness": "devin" if a.get("kind") == "devin" else "agy" if a.get("kind") == "agy-cua" else "opencode", "model": a.get("model") or self.cfg["model"], "fallback": a.get("fallback"), "tier_pool": a.get("pool"), "model_history": a.get("model_history"), "launcher": build_version()},
                 "observed": {"node": platform.node(), "run_id": a.get("run_id"), "sandbox_id": a.get("sandbox_id"), "workdir": a.get("workdir"), "local_base_rev": a.get("local_base_rev"), "seed_commit": a.get("seed_commit"),
                              "result_file": str(self.dir / "attempts" / f"{a['attempt_id']}.result.json"), "status": res.get("status"), "stop_reason": res.get("stop_reason"),
                              "tool_calls": res.get("tool_calls"), "usage": res.get("usage"), "files": (patch or {}).get("files") or files, "artifacts": files, "error": res.get("error")},
@@ -3911,7 +3917,7 @@ def make_handler(L, token):
             return json.loads(self.rfile.read(n) or b"{}")
         def do_GET(self):
             if rails_access is not None and self.path.startswith('/v1/rails/'):
-                code, obj = handle_read(self, L, rails_access, MODELS.keys() | AGY_MODELS | set(devin_harness.DEVIN_MODELS))
+                code, obj = handle_read(self, L, rails_access, MODELS.keys() | AGY_MODELS | DEVIN_MODEL_SET)
                 return self._send(code, obj, rails=True)
             if not self._auth(): return
             p = self.path.split("?")[0].strip("/").split("/"); q = dict(x.split("=", 1) for x in self.path.partition("?")[2].split("&") if "=" in x)

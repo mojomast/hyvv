@@ -32,6 +32,7 @@ $payload = @(
   "rails_log_source.py",
   "contrib/rizzstack_rails",
   "agy_cua_mcp.py",
+  "devin_harness.py",
   "brief.schema.json",
   "result.schema.json",
   "config.example.json"
