@@ -6,7 +6,8 @@ script moves it to Devin's XDG data dir with mode 600, and every exit path remov
 Credential bytes are never returned, logged, or placed in events, results, or attempt records.
 """
 from __future__ import annotations
-import json, logging, os, re, shlex
+import json, logging, math, os, re, shlex
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEVIN_CLI_VERSION = "3000.17.16"
@@ -18,6 +19,7 @@ DEVIN_MODELS = ("swe-2-1", "swe-2-1-low", "swe-2-1-medium", "swe-2-1-high", "swe
 DEVIN_DEFAULT_MODEL = "swe-2-1"
 _PAID_SUFFIXES = ("-lightning", "-fast")
 DEVIN_TIMEOUT_S = (60, 1800, 3600)  # min, default, max
+DEVIN_STEP_CAP = 200
 DEVIN_RUN_ROOT = "/tmp/orbit-devin"
 _LOG = logging.getLogger("hyvv.devin")
 
@@ -25,6 +27,8 @@ _MODEL_RE = re.compile(r"[A-Za-z0-9._-]+\Z")
 _COG_RE = re.compile(r"cog_[A-Za-z0-9_-]+")
 _SECRET_LINE_RE = re.compile(
     r'(?im)^([^\r\n=]*(?:api_key|token|secret|password)[^\r\n=]*=\s*)(["\'])([^\r\n]*?)\2')
+_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$")
 
 
 def devin_models(cfg):
@@ -130,9 +134,34 @@ def classify_devin_exit(code, stdout, stderr):
     return result("failed", f"devin exit code {code}: " + redact_devin(err.strip()[-300:]))
 
 
-def parse_devin_export(raw):
-    """Parse a Devin --export JSON file into turn count and usage metrics."""
-    empty = {"parsed": False, "turns": None, "usage": None}
+def _step_ts_epoch(ts):
+    """Epoch seconds for a redacted-step timestamp, including up to nanosecond precision."""
+    match = _TS_RE.fullmatch(ts or "")
+    if not match:
+        return None
+    try:
+        year, month, day, hour, minute, second = (int(x) for x in match.groups()[:6])
+        epoch = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc).timestamp()
+        zone = match.group(8)
+        if zone != "Z":
+            zh, zm = int(zone[1:3]), int(zone[4:6])
+            if zh > 23 or zm > 59:
+                return None
+            epoch -= (1 if zone[0] == "+" else -1) * (zh * 3600 + zm * 60)
+        fraction = match.group(7)
+        return epoch + (float("0." + fraction) if fraction else 0.0)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _metric_int(metrics, key):
+    value = metrics.get(key) if isinstance(metrics, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def parse_devin_export(raw, ended_at=None):
+    """Parse a Devin --export JSON file into turn count, usage metrics, and redacted step timing."""
+    empty = {"parsed": False, "turns": None, "usage": None, "steps": [], "steps_dropped": 0}
     try:
         if isinstance(raw, (bytes, bytearray)):
             raw = raw.decode("utf-8", "replace")
@@ -153,7 +182,44 @@ def parse_devin_export(raw):
         if isinstance(value, dict):
             usage = value
             break
-    return {"parsed": True, "turns": turns, "usage": usage}
+    agent_steps = []
+    raw_steps = obj.get("steps")
+    if isinstance(raw_steps, list):
+        agent_steps = [x for x in raw_steps if isinstance(x, dict) and x.get("source") == "agent"]
+    steps_dropped = max(0, len(agent_steps) - DEVIN_STEP_CAP)
+    steps = []
+    for item in agent_steps[:DEVIN_STEP_CAP]:
+        step_id = item.get("step_id")
+        ts = item.get("timestamp")
+        metrics = item.get("metrics")
+        calls = item.get("tool_calls")
+        steps.append({
+            "step": step_id if isinstance(step_id, int) and not isinstance(step_id, bool) else None,
+            "ts": ts if isinstance(ts, str) and len(ts) <= 40 and _TS_RE.fullmatch(ts) else None,
+            "prompt": _metric_int(metrics, "prompt_tokens"),
+            "cached": _metric_int(metrics, "cached_tokens"),
+            "completion": _metric_int(metrics, "completion_tokens"),
+            "tool": isinstance(calls, list) and bool(calls),
+            "dur_s": None,
+        })
+    epochs = [_step_ts_epoch(x["ts"]) if x["ts"] is not None else None for x in steps]
+    end = None
+    if isinstance(ended_at, (int, float)) and not isinstance(ended_at, bool):
+        try:
+            end = float(ended_at)
+            if not math.isfinite(end):
+                end = None
+        except (OverflowError, ValueError):
+            end = None
+    for index, step in enumerate(steps):
+        left = epochs[index]
+        right = epochs[index + 1] if index + 1 < len(steps) else end
+        if left is None or right is None:
+            continue
+        duration = round(right - left, 3)
+        if duration >= 0:
+            step["dur_s"] = duration
+    return {"parsed": True, "turns": turns, "usage": usage, "steps": steps, "steps_dropped": steps_dropped}
 
 
 def devin_run_script(workdir, model, timeout_s, run_dir, binary="devin"):
@@ -177,14 +243,15 @@ echo $$ > "$RD/pid"
 cd {q(workdir)} || {{
   printf '%s\\n' 127 > "$RD/exit_code"
   rm -f "$RD/data/devin/credentials.toml" "$RD/credentials.toml"
-  touch "$RD/done"
+  touch -d "@$(date +%s.%N)" "$RD/done" 2>/dev/null || touch "$RD/done"
   exit 127
 }}
+# done gets an exact mtime: the kernel's coarse file clock can lag date(1), and ended_at derives from it
 timeout -k 30 {seconds} {argv} < /dev/null > "$RD/stdout.log" 2> "$RD/stderr.log"
 code=$?
 printf '%s\\n' "$code" > "$RD/exit_code"
 rm -f "$RD/data/devin/credentials.toml" "$RD/credentials.toml"
-touch "$RD/done"
+touch -d "@$(date +%s.%N)" "$RD/done" 2>/dev/null || touch "$RD/done"
 exit "$code"
 """
 
@@ -291,6 +358,14 @@ class DevinRunner:
         stdout = await self._cat(sb, rd + "/stdout.log")
         stderr = await self._cat(sb, rd + "/stderr.log")
         export = await self._cat(sb, rd + "/export.json")
+        done = shlex.quote(rd + "/done")
+        try:
+            stat_out, _, _ = await self.be._sh(
+                sb, f"stat -c %.9Y {done} 2>/dev/null || stat -c %Y {done} 2>/dev/null")
+            ended_at = float(stat_out.strip())
+        except (TypeError, ValueError) as exc:
+            _LOG.debug("devin done-marker mtime unavailable: %s", exc)
+            ended_at = None
         verdict = classify_devin_exit(code, stdout, stderr)
         ok = verdict["status"] == "succeeded"
         reason = verdict["reason"]
@@ -300,7 +375,7 @@ class DevinRunner:
                 "tool_calls": None,
                 "usage": {"harness": "devin", "model": a.get("model"),
                           "cli_version": DEVIN_CLI_VERSION,
-                          "export": parse_devin_export(export)},
+                          "export": parse_devin_export(export, ended_at=ended_at)},
                 "error": reason,
                 "artifacts": [{"path": rd + "/export.json", "size": len(export)}],
                 "transcript": redact_devin(export)[:200000]}
