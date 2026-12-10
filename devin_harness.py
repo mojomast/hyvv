@@ -155,8 +155,55 @@ def _step_ts_epoch(ts):
 
 
 def _metric_int(metrics, key):
-    value = metrics.get(key) if isinstance(metrics, dict) else None
+    return _plain_int(metrics.get(key)) if isinstance(metrics, dict) else None
+
+
+def _first_of(obj, keys, kind):
+    """First value in obj under keys that is an instance of kind, else None."""
+    for key in keys:
+        value = obj.get(key)
+        if isinstance(value, kind):
+            return value
+    return None
+
+
+def _plain_int(value):
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _compact_step(item):
+    """Redacted timing/usage summary of one agent step: ints, a bool and a validated timestamp only."""
+    ts = item.get("timestamp")
+    metrics = item.get("metrics")
+    calls = item.get("tool_calls")
+    return {
+        "step": _plain_int(item.get("step_id")),
+        "ts": ts if isinstance(ts, str) and len(ts) <= 40 and _TS_RE.fullmatch(ts) else None,
+        "prompt": _metric_int(metrics, "prompt_tokens"),
+        "cached": _metric_int(metrics, "cached_tokens"),
+        "completion": _metric_int(metrics, "completion_tokens"),
+        "tool": isinstance(calls, list) and bool(calls),
+        "dur_s": None,
+    }
+
+
+def _end_epoch(ended_at):
+    if not isinstance(ended_at, (int, float)) or isinstance(ended_at, bool):
+        return None
+    end = float(ended_at)
+    return end if math.isfinite(end) else None
+
+
+def _fill_durations(steps, end):
+    """dur_s = next step's ts (or end, for the last step) minus this step's ts; never negative."""
+    epochs = [_step_ts_epoch(x["ts"]) if x["ts"] is not None else None for x in steps] + [end]
+    for index, step in enumerate(steps):
+        left, right = epochs[index], epochs[index + 1]
+        if left is None or right is None:
+            continue
+        duration = round(right - left, 3)
+        if duration >= 0:
+            step["dur_s"] = duration
 
 
 def parse_devin_export(raw, ended_at=None):
@@ -170,56 +217,14 @@ def parse_devin_export(raw, ended_at=None):
         return dict(empty)
     if not isinstance(obj, dict):
         return dict(empty)
-    turns = None
-    for key in ("steps", "messages", "turns"):
-        value = obj.get(key)
-        if isinstance(value, list):
-            turns = len(value)
-            break
-    usage = None
-    for key in ("final_metrics", "usage"):
-        value = obj.get(key)
-        if isinstance(value, dict):
-            usage = value
-            break
-    agent_steps = []
-    raw_steps = obj.get("steps")
-    if isinstance(raw_steps, list):
-        agent_steps = [x for x in raw_steps if isinstance(x, dict) and x.get("source") == "agent"]
-    steps_dropped = max(0, len(agent_steps) - DEVIN_STEP_CAP)
-    steps = []
-    for item in agent_steps[:DEVIN_STEP_CAP]:
-        step_id = item.get("step_id")
-        ts = item.get("timestamp")
-        metrics = item.get("metrics")
-        calls = item.get("tool_calls")
-        steps.append({
-            "step": step_id if isinstance(step_id, int) and not isinstance(step_id, bool) else None,
-            "ts": ts if isinstance(ts, str) and len(ts) <= 40 and _TS_RE.fullmatch(ts) else None,
-            "prompt": _metric_int(metrics, "prompt_tokens"),
-            "cached": _metric_int(metrics, "cached_tokens"),
-            "completion": _metric_int(metrics, "completion_tokens"),
-            "tool": isinstance(calls, list) and bool(calls),
-            "dur_s": None,
-        })
-    epochs = [_step_ts_epoch(x["ts"]) if x["ts"] is not None else None for x in steps]
-    end = None
-    if isinstance(ended_at, (int, float)) and not isinstance(ended_at, bool):
-        try:
-            end = float(ended_at)
-            if not math.isfinite(end):
-                end = None
-        except (OverflowError, ValueError):
-            end = None
-    for index, step in enumerate(steps):
-        left = epochs[index]
-        right = epochs[index + 1] if index + 1 < len(steps) else end
-        if left is None or right is None:
-            continue
-        duration = round(right - left, 3)
-        if duration >= 0:
-            step["dur_s"] = duration
-    return {"parsed": True, "turns": turns, "usage": usage, "steps": steps, "steps_dropped": steps_dropped}
+    listed = _first_of(obj, ("steps", "messages", "turns"), list)
+    raw_steps = obj.get("steps") if isinstance(obj.get("steps"), list) else []
+    agent_steps = [x for x in raw_steps if isinstance(x, dict) and x.get("source") == "agent"]
+    steps = [_compact_step(x) for x in agent_steps[:DEVIN_STEP_CAP]]
+    _fill_durations(steps, _end_epoch(ended_at))
+    return {"parsed": True, "turns": len(listed) if listed is not None else None,
+            "usage": _first_of(obj, ("final_metrics", "usage"), dict),
+            "steps": steps, "steps_dropped": max(0, len(agent_steps) - DEVIN_STEP_CAP)}
 
 
 def devin_run_script(workdir, model, timeout_s, run_dir, binary="devin"):
