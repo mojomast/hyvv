@@ -35,6 +35,17 @@ if _landing_export is None:  # pragma: no cover - loaded from a sibling copy
     except Exception:
         _landing_export = None
 
+try:  # shipped beside launcher.py in the wheel; a bare launcher.py copy still imports (kind "devin" is then refused)
+    import devin_harness
+except ImportError:  # pragma: no cover - launcher.py copied alone
+    devin_harness = None
+DEVIN_MODEL_SET = set(devin_harness.DEVIN_MODELS) if devin_harness else set()
+
+
+def _devin_module():
+    if devin_harness is None: raise ValueError("kind devin needs devin_harness.py beside launcher.py")
+    return devin_harness
+
 try:  # the vendored standard-library brief/attempt validator (B3)
     from hyvv import rizzstack_validators as _rizzstack_validators
 except ImportError:  # pragma: no cover - loaded from the sibling hyvv/ package
@@ -178,7 +189,8 @@ MONTHLY_LIMIT_HINT = re.compile(r"monthly|limitName", re.I)
 # ---- task kinds. "opencode" (default) = Cua agents harness in a sandbox; "agy-cua" = Antigravity CLI
 # on the PC host whose ONLY tools are a cua MCP server bound to that attempt's own sandbox.
 # "check" = a check-run job: no model; run brief.commands in a container and report exit codes + logs.
-KINDS = ("opencode", "agy-cua", "check")
+# "devin" = Devin CLI (Cognition) headless in the attempt's Cua sandbox with the free SWE models.
+KINDS = ("opencode", "agy-cua", "check", "devin")
 # ids from `agy models`, Oct 21 2026 ("gemini-4-argon" is accepted as an alias; status SUCCESS in the smoke test)
 AGY_MODELS = {"gemini-4-argon", "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high",
               "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
@@ -654,7 +666,7 @@ def build_landed_event(a, cfg=None, result_path=None):
     brief = a.get("brief") or {}
     cfg = cfg or {}
     kind = a.get("kind") or brief.get("kind") or "opencode"
-    harness = a.get("harness") or ("agy" if kind == "agy-cua" else ("check" if kind == "check" else "opencode"))
+    harness = a.get("harness") or ("devin" if kind == "devin" else "agy" if kind == "agy-cua" else ("check" if kind == "check" else "opencode"))
     coordinator_id, coordinator_session = _coordinator_parts(a)
     if not coordinator_id:
         coordinator_id = str(cfg.get("launcher_id") or cfg.get("worker_id") or cfg.get("source") or "launcher").strip()
@@ -1343,6 +1355,8 @@ def load_config(path):
     cfg.setdefault("extra_binds", ["127.0.0.1"])  # loopback listener; memory only, never written back
     cfg.setdefault("agy_exe", str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"))
     cfg.setdefault("agy_permissions", None)  # None = agy_cua_mcp.DEFAULT_PERMS (UI only: no computer:shell/file)
+    cfg.setdefault("devin_image", None)  # image with the Devin CLI; required only by kind "devin"
+    cfg.setdefault("devin_credentials_file", None)  # credentials.toml written by `devin auth login`
     cfg.setdefault("security_profiles", {})  # name -> profile for check jobs (see validate_security_profiles)
     cfg.setdefault("check_security_profile", "default")
     validate_security_profiles(cfg)
@@ -1596,6 +1610,7 @@ class CuaBackend:
         self._sb = {}
         self._sdc = {}
         self.agy = AgyCuaRunner(self)
+        self.devin = devin_harness.DevinRunner(self, sandbox_name, render_prompt) if devin_harness else None
         self.checks = DockerCheckRunner(cfg)  # check jobs: docker directly (Cua cannot set a seccomp profile)
 
     async def check_start(self, a): return await self.checks.start(a)
@@ -1672,6 +1687,7 @@ class CuaBackend:
 
     async def environment(self, a):
         if a.get("kind") == "agy-cua": return await self.agy.environment(a)
+        if a.get("kind") == "devin": return await self.devin.environment(a)
         sb = await self._sandbox(a["sandbox"])
         o, _, _ = await self._sh(sb, "printf 'host=%s\\nkernel=%s\\n' \"$(hostname)\" \"$(uname -sr)\"; "
                                      "ls -d $HOME/.cua/tools/opencode/* 2>/dev/null | head -1 | sed 's/^/opencode_install=/'; "
@@ -1768,6 +1784,7 @@ class CuaBackend:
 
     async def start(self, attempt, key):
         if attempt.get("kind") == "agy-cua": return await self.agy.start(attempt)
+        if attempt.get("kind") == "devin": return await self.devin.start(attempt)
         cua, cfg, b = self.cua, self.cfg, attempt["brief"]
         proj = cfg["projects"].get(b.get("project", ""), {})
         if b.get("assigned_files") and not proj.get("path"):
@@ -1811,6 +1828,7 @@ class CuaBackend:
 
     async def events(self, a, cursor):
         if a.get("kind") == "agy-cua": return await self.agy.events(a, cursor)
+        if a.get("kind") == "devin": return await self.devin.events(a, cursor)
         page = await (await self._run(a)).events(cursor, 200)
         if self.cfg.get('rails_enabled') is True:
             from rails_log_source import sdk_tool_fields
@@ -1820,12 +1838,14 @@ class CuaBackend:
 
     async def interrupt(self, a):
         if a.get("kind") == "agy-cua": return await self.agy.interrupt(a)
+        if a.get("kind") == "devin": return await self.devin.interrupt(a)
         r = await self._run(a)
         await r.interrupt()
         await r.stop()
 
     async def result(self, a):
         if a.get("kind") == "agy-cua": return await self.agy.result(a)
+        if a.get("kind") == "devin": return await self.devin.result(a)
         r = await self._run(a)
         res = await r.result()
         arts = [{"path": x.path, "size": x.size} for x in await r.artifacts()]
@@ -1841,6 +1861,7 @@ class CuaBackend:
 
     async def cleanup(self, a):
         if a.get("kind") == "agy-cua": return await self.agy.cleanup(a)
+        if a.get("kind") == "devin": return await self.devin.cleanup(a)
         name = a.get("sandbox")
         if not name: return
         try: await self.client.sandboxes().delete(name)
@@ -2784,6 +2805,10 @@ class Launcher:
                 m = AGY_TIERS.get(sel, sel)
                 if m not in AGY_MODELS: raise ValueError(f"agy tier/model not allowed: {sel} (tiers: {', '.join(AGY_TIERS)})")
                 spec = {"name": m, "tier": next((t for t, v in AGY_TIERS.items() if v == m and sel in (t, m)), None)}
+            elif kind == "devin":
+                spec = {"name": _devin_module().resolve_devin_model(self.cfg, model or brief.get("model") or brief.get("tier"))}
+                if not self.cfg["projects"].get(brief.get("project", ""), {}).get("path"):
+                    raise ValueError("devin needs brief.project naming a local-path project on this PC")
             else:
                 spec = model_spec(self.cfg, model or brief.get("model") or brief.get("tier"), brief)  # ValueError -> 400
             if brief.get("verify_of") is not None: self._check_verify_of(brief, kind)
@@ -2834,7 +2859,7 @@ class Launcher:
         with self.lock:
             _, event, _ = emit_landed_record(a, self.dir, self.cfg, result_path)
             if self.rails:
-                self.rails.receipt(a['attempt_id'], event.get(LANDED_USAGE_ATTR), MODELS.keys() | AGY_MODELS,
+                self.rails.receipt(a['attempt_id'], event.get(LANDED_USAGE_ATTR), MODELS.keys() | AGY_MODELS | DEVIN_MODEL_SET,
                                    agy=a.get('kind') == 'agy-cua')
             return event
 
@@ -2858,7 +2883,7 @@ class Launcher:
         existing = _scan_landed_events(outbox)
         recorded_receipts = self.rails.final_receipts() if self.rails is not None else set()
         created_events = []
-        models = MODELS.keys() | AGY_MODELS
+        models = MODELS.keys() | AGY_MODELS | DEVIN_MODEL_SET
         for a in terminal:
             aid = a.get("attempt_id")
             try:
@@ -3265,13 +3290,15 @@ class Launcher:
                     a["cursor"] = 0
             if not a.get("run_id"):
                 agy = a.get("kind") == "agy-cua"
+                devin = a.get("kind") == "devin"
+                host_auth = agy or devin
                 if a.get("pool") and not a.get("model"):
                     a["model"] = self._pick_free(a) or MODELS["deepseek-v4.1-flash-free"]["fallback"]; a["model_history"].append({"model": a["model"], "at": time.time()}); self._save(a)
                 # Pick the key after the model is known so free-pool / fallback / aliases use the right source.
-                spec = model_spec(self.cfg, a.get("model"), a.get("brief"))
+                spec = {"key": "none"} if devin else model_spec(self.cfg, a.get("model"), a.get("brief"))
                 src = spec.get("key") or "none"
-                key = "" if agy or src == "none" else provider_key(self.cfg, src)  # agy uses the host's own agy sign-in; no key passed
-                if not agy and src != "none" and not key:
+                key = "" if host_auth or src == "none" else provider_key(self.cfg, src)  # agy/devin use their own sign-in; no key passed
+                if not host_auth and src != "none" and not key:
                     fb = spec.get("fallback")
                     if spec.get("fallback_on_missing_key") and self._may_fallback(a, spec):
                         # Opt-in models (nous) roll their fallback instead of failing before start.
@@ -3289,7 +3316,7 @@ class Launcher:
                 ids = await self.backend.start(a, key); del key
                 a.update(ids)
                 if ids.get("sandbox"): self._cleaned_sandboxes.discard(ids["sandbox"])
-                self._set(a, "running", ("agy" if agy else "opencode") + " run started", {"run_id": ids["run_id"]})
+                self._set(a, "running", ("devin" if devin else "agy" if agy else "opencode") + " run started", {"run_id": ids["run_id"]})
             last_hb = last_ev = time.time()
             while True:
                 if a.get("budget_stop") or (deadline and time.time() >= deadline):
@@ -3313,7 +3340,7 @@ class Launcher:
                     if out or time.time() - last_hb >= HEARTBEAT_S: last_hb = time.time()
                 for e in evs:
                     txt = e.get("text") or e.get("line") or ""
-                    if e["kind"] == "error" and a.get("kind") == "agy-cua": continue  # agy has no backoff/fallback path
+                    if e["kind"] == "error" and a.get("kind") in ("agy-cua", "devin"): continue  # agy/devin have no backoff/fallback path
                     if e["kind"] == "error" and FREE_TIER_DENIED.search(txt):
                         return await self._backoff(a, exhausted=True, reason="free tier refused")
                     if e["kind"] == "error" and MODEL_UNAVAILABLE.search(txt):
@@ -3672,7 +3699,7 @@ class Launcher:
             except Exception: claims = {"unparsed": True}
         return {"schema": "orbit.local-worker.result/v1", "attempt_id": a["attempt_id"],
                 "source": {"project": b.get("project"), "repo_rev": b.get("source_rev"), "input_manifest_sha256": b.get("input_manifest_sha256"),
-                           "image": self.cfg["image"], "kind": a.get("kind") or "opencode", "mode": a.get("mode"), "tier": a.get("tier"), "harness": "agy" if a.get("kind") == "agy-cua" else "opencode", "model": a.get("model") or self.cfg["model"], "fallback": a.get("fallback"), "tier_pool": a.get("pool"), "model_history": a.get("model_history"), "launcher": build_version()},
+                           "image": self.cfg.get("devin_image") if a.get("kind") == "devin" else self.cfg["image"], "kind": a.get("kind") or "opencode", "mode": a.get("mode"), "tier": a.get("tier"), "harness": "devin" if a.get("kind") == "devin" else "agy" if a.get("kind") == "agy-cua" else "opencode", "model": a.get("model") or self.cfg["model"], "fallback": a.get("fallback"), "tier_pool": a.get("pool"), "model_history": a.get("model_history"), "launcher": build_version()},
                 "observed": {"node": platform.node(), "run_id": a.get("run_id"), "sandbox_id": a.get("sandbox_id"), "workdir": a.get("workdir"), "local_base_rev": a.get("local_base_rev"), "seed_commit": a.get("seed_commit"),
                              "result_file": str(self.dir / "attempts" / f"{a['attempt_id']}.result.json"), "status": res.get("status"), "stop_reason": res.get("stop_reason"),
                              "tool_calls": res.get("tool_calls"), "usage": res.get("usage"), "files": (patch or {}).get("files") or files, "artifacts": files, "error": res.get("error")},
@@ -3890,7 +3917,7 @@ def make_handler(L, token):
             return json.loads(self.rfile.read(n) or b"{}")
         def do_GET(self):
             if rails_access is not None and self.path.startswith('/v1/rails/'):
-                code, obj = handle_read(self, L, rails_access, MODELS.keys() | AGY_MODELS)
+                code, obj = handle_read(self, L, rails_access, MODELS.keys() | AGY_MODELS | DEVIN_MODEL_SET)
                 return self._send(code, obj, rails=True)
             if not self._auth(): return
             p = self.path.split("?")[0].strip("/").split("/"); q = dict(x.split("=", 1) for x in self.path.partition("?")[2].split("&") if "=" in x)
