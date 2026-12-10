@@ -13,6 +13,9 @@ import launcher, devin_harness as dh  # noqa: E402
 
 SECRET = b'[auth]\napi_key = "cog_TESTONLYnotarealtoken_0123456789abcdef"\n'
 POSIX = os.name != "nt"
+# The run script executes inside the Linux bee sandbox (GNU coreutils `timeout`, `stat -c`); macOS and
+# Windows hosts only run the pure tests.
+LINUX = sys.platform.startswith("linux")
 
 FAKE_DEVIN = r'''#!/bin/sh
 # fake devin: records what it saw, never prints the credential
@@ -119,7 +122,7 @@ class Export(unittest.TestCase):
         self.assertFalse(dh.parse_devin_export("")["parsed"])
 
 
-@unittest.skipUnless(POSIX, "runs the generated sh script")
+@unittest.skipUnless(LINUX, "runs the generated sh script with GNU coreutils, as in the Linux sandbox")
 class RunScript(unittest.TestCase):
     def _run(self, mode="ok", timeout_s=60):
         d = tempfile.mkdtemp(); wd = Path(d, "work dir"); wd.mkdir(); rd = Path(d, "run"); rd.mkdir(mode=0o700)
@@ -159,7 +162,7 @@ class _LocalSd:
         Path(path).parent.mkdir(parents=True, exist_ok=True); Path(path).write_bytes(data)
 
 
-@unittest.skipUnless(POSIX, "fake sandbox shell is POSIX sh")
+@unittest.skipUnless(LINUX, "fake sandbox shell runs the Linux run script")
 class Runner(unittest.TestCase):
     """DevinRunner against a fake backend whose sandbox shell is the local sh."""
     def _be(self, d, cred=True, image="cua-bee-devin:test"):
