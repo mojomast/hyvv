@@ -27,7 +27,8 @@ seen="$(dirname "$XDG_DATA_HOME")/seen.txt"
 } > "$seen"
 export_path=""; prev=""
 for a in "$@"; do [ "$prev" = "--export" ] && export_path="$a"; prev="$a"; done
-[ -n "$export_path" ] && printf '%s' '{"steps":[{"role":"user"},{"role":"agent"}],"final_metrics":{"total_prompt_tokens":11,"total_completion_tokens":3}}' > "$export_path"
+ts="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+[ -n "$export_path" ] && printf '{"steps":[{"source":"user","timestamp":"%s","message":"hi"},{"source":"agent","step_id":2,"timestamp":"%s","message":"cog_ABCDEFshouldberedacted99","metrics":{"prompt_tokens":11,"completion_tokens":3,"cached_tokens":4},"tool_calls":[{"name":"exec"}]}],"final_metrics":{"total_prompt_tokens":11,"total_completion_tokens":3}}' "$ts" "$ts" > "$export_path"
 case "${FAKE_DEVIN_MODE:-ok}" in
   ok) echo "edited src/app.py; leaked cog_ABCDEFshouldberedacted99" ; exit 0 ;;
   auth) echo "Error: Login canceled" >&2 ; exit 1 ;;
@@ -35,6 +36,12 @@ case "${FAKE_DEVIN_MODE:-ok}" in
   slow) sleep 30 ; exit 0 ;;
 esac
 '''
+
+
+class BriefSchema(unittest.TestCase):
+    def test_devin_kind_in_brief_schema(self):
+        kinds = json.loads((ROOT / "brief.schema.json").read_text())["properties"]["kind"]["enum"]
+        self.assertIn("devin", kinds); self.assertIn("opencode", kinds); self.assertIn("agy-cua", kinds)
 
 
 class Models(unittest.TestCase):
@@ -120,6 +127,63 @@ class Export(unittest.TestCase):
         self.assertEqual((m["parsed"], m["turns"], m["usage"]), (True, 2, {"total_prompt_tokens": 5}))
         m = dh.parse_devin_export("garbage"); self.assertEqual((m["parsed"], m["turns"], m["usage"]), (False, None, None))
         self.assertFalse(dh.parse_devin_export("")["parsed"])
+
+    EXPORT = {"steps": [
+        {"step_id": 1, "source": "system", "timestamp": "2026-12-10T01:21:18.173793881+00:00", "message": "SYSTEM PROMPT"},
+        {"step_id": 7, "source": "user", "timestamp": "2026-12-10T01:21:18.292228782+00:00", "message": "do it"},
+        {"step_id": 9, "source": "agent", "timestamp": "2026-12-10T01:21:18.295489476+00:00", "model_name": "swe-2-1-medium",
+         "message": "", "reasoning_content": "cog_REASONINGSECRET0123456789", "metrics": {"prompt_tokens": 13392, "completion_tokens": 117},
+         "tool_calls": [{"function_name": "exec", "arguments": {"command": "echo api_key=hunter2hunter2"}}]},
+        {"step_id": 10, "source": "agent", "timestamp": "2026-12-10T01:21:20.969340667+00:00",
+         "metrics": {"prompt_tokens": 16748, "completion_tokens": 1305, "cached_tokens": 13344}, "tool_calls": [{"function_name": "edit"}]},
+        {"step_id": 11, "source": "agent", "timestamp": "2026-12-10T01:21:50.193067888Z",
+         "metrics": {"prompt_tokens": 18204, "completion_tokens": 282, "cached_tokens": 16704}, "tool_calls": [],
+         "message": "done; token cog_FINALSECRET0123456789"}],
+        "final_metrics": {"total_prompt_tokens": 48344, "total_completion_tokens": 1704, "total_cached_tokens": 30048, "total_steps": 11}}
+
+    def test_steps_timing(self):
+        import datetime
+        end = datetime.datetime(2026, 12, 10, 1, 21, 57, 818000, tzinfo=datetime.timezone.utc).timestamp()
+        m = dh.parse_devin_export(json.dumps(self.EXPORT), ended_at=end)
+        self.assertEqual(m["turns"], 5); self.assertEqual(m["usage"]["total_completion_tokens"], 1704)
+        st = m["steps"]; self.assertEqual(m["steps_dropped"], 0)
+        self.assertEqual([x["step"] for x in st], [9, 10, 11])  # agent steps only
+        self.assertEqual(st[0], {"step": 9, "ts": "2026-12-10T01:21:18.295489476+00:00", "dur_s": 2.674,
+                                 "prompt": 13392, "cached": None, "completion": 117, "tool": True})
+        self.assertEqual((st[1]["dur_s"], st[1]["cached"], st[1]["tool"]), (29.224, 13344, True))
+        self.assertEqual((st[2]["ts"], st[2]["dur_s"], st[2]["tool"]), ("2026-12-10T01:21:50.193067888Z", 7.625, False))
+        blob = json.dumps(m)
+        for leak in ("SECRET", "hunter2", "api_key", "SYSTEM PROMPT", "swe-2-1-medium", "echo"):
+            self.assertNotIn(leak, blob)
+
+    def test_steps_last_duration_unknown_without_end(self):
+        st = dh.parse_devin_export(json.dumps(self.EXPORT))["steps"]
+        self.assertEqual(st[1]["dur_s"], 29.224); self.assertIsNone(st[2]["dur_s"])
+
+    def test_steps_are_sanitised(self):
+        bad = {"steps": [
+            {"source": "agent", "step_id": "x", "timestamp": "cog_NOTATIMESTAMP0123456789", "metrics": {"prompt_tokens": "9", "completion_tokens": True}},
+            {"source": "agent", "step_id": 3, "timestamp": 12345, "metrics": "nope", "tool_calls": "nope"},
+            {"source": "agent"}, "not-a-step", None,
+            {"source": "agent", "step_id": 4, "timestamp": "2026-12-10T01:00:05Z", "metrics": {"completion_tokens": 5}},
+            {"source": "agent", "step_id": 5, "timestamp": "2026-12-10T01:00:01Z", "metrics": {"completion_tokens": 5}}]}
+        m = dh.parse_devin_export(json.dumps(bad), ended_at="soon")
+        st = m["steps"]; self.assertEqual(len(st), 5)
+        self.assertEqual(st[0], {"step": None, "ts": None, "dur_s": None, "prompt": None, "cached": None, "completion": None, "tool": False})
+        self.assertEqual((st[1]["step"], st[1]["ts"], st[1]["tool"]), (3, None, False))
+        self.assertIsNone(st[3]["dur_s"])  # clock went backwards: no negative durations
+        self.assertIsNone(st[4]["dur_s"])  # non-numeric ended_at is ignored
+        self.assertNotIn("NOTATIMESTAMP", json.dumps(m))
+        self.assertEqual(dh.parse_devin_export("garbage")["steps"], [])
+        self.assertEqual(dh.parse_devin_export('{"final_metrics":{}}')["steps"], [])
+
+    def test_steps_are_capped(self):
+        steps = [{"source": "agent", "step_id": i, "timestamp": "2026-12-10T01:00:00Z", "message": "x" * 5000,
+                  "metrics": {"prompt_tokens": 1, "completion_tokens": 1}} for i in range(1000)]
+        m = dh.parse_devin_export(json.dumps({"steps": steps}))
+        self.assertEqual(len(m["steps"]), dh.DEVIN_STEP_CAP); self.assertEqual(dh.DEVIN_STEP_CAP, 200)
+        self.assertEqual(m["steps_dropped"], 800); self.assertEqual(m["steps"][0]["step"], 0)
+        self.assertLess(len(json.dumps(m)), 40000)
 
 
 @unittest.skipUnless(LINUX, "runs the generated sh script with GNU coreutils, as in the Linux sandbox")
@@ -217,6 +281,12 @@ class Runner(unittest.TestCase):
         self.assertEqual(res["usage"]["harness"], "devin"); self.assertEqual(res["usage"]["model"], "swe-2-1")
         self.assertEqual(res["usage"]["export"]["turns"], 2)
         self.assertIn("steps", res["transcript"])
+        st = res["usage"]["export"]["steps"]
+        self.assertEqual(len(st), 1); self.assertEqual(res["usage"]["export"]["steps_dropped"], 0)
+        self.assertEqual((st[0]["step"], st[0]["prompt"], st[0]["cached"], st[0]["completion"], st[0]["tool"]), (2, 11, 4, 3, True))
+        # last step duration comes from the run's done marker, so it is known and small
+        self.assertIsInstance(st[0]["dur_s"], float); self.assertGreaterEqual(st[0]["dur_s"], 0.0); self.assertLess(st[0]["dur_s"], 60.0)
+        self.assertNotIn("shouldberedacted", json.dumps(res["usage"]))
         sbs.delete.assert_awaited_with("devin-0123456789")
         blob = json.dumps([ids, evs, res, env, a], default=str)
         self.assertNotIn("cog_TESTONLY", blob); self.assertNotIn("api_key", blob)
